@@ -473,9 +473,10 @@ class ContextCompressor(ContextEngine):
         self._ineffective_compression_count: int = 0
         self._summary_failure_cooldown_until: float = 0.0
         self._last_summary_error: Optional[str] = None
-        # When summary generation fails and a static fallback is inserted,
-        # record how many turns were unrecoverably dropped so callers
-        # (gateway hygiene, /compress) can surface a visible warning.
+        # When summary generation fails, the compressor returns the raw
+        # transcript unchanged. Record how many turns would have been dropped
+        # so callers (gateway hygiene, /compress) can surface a visible
+        # warning without inserting a fallback marker or losing context.
         self._last_summary_dropped_count: int = 0
         self._last_summary_fallback_used: bool = False
         # When a user-configured summary model fails and we recover by
@@ -804,9 +805,10 @@ class ContextCompressor(ContextEngine):
                 related to this topic and is more aggressive about compressing
                 everything else.  Inspired by Claude Code's ``/compact``.
 
-        Returns None if all attempts fail — the caller should drop
-        the middle turns without a summary rather than inject a useless
-        placeholder.
+        Returns None if all attempts fail. The caller must then leave the
+        original transcript unchanged; dropping unsummarized turns is silent
+        context loss, which is worse than trying again later or surfacing an
+        explicit context-limit error.
         """
         now = time.monotonic()
         if now < self._summary_failure_cooldown_until:
@@ -967,8 +969,8 @@ The user has requested that this compaction PRIORITISE preserving all informatio
             self._summary_failure_cooldown_until = time.monotonic() + _SUMMARY_FAILURE_COOLDOWN_SECONDS
             self._last_summary_error = "no auxiliary LLM provider configured"
             logging.warning("Context compression: no provider available for "
-                            "summary. Middle turns will be dropped without summary "
-                            "for %d seconds.",
+                            "summary. Conversation will be preserved raw "
+                            "for %d seconds before retrying compression.",
                             _SUMMARY_FAILURE_COOLDOWN_SECONDS)
             return None
         except Exception as e:
@@ -1390,6 +1392,7 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                 related to this topic and be more aggressive about compressing
                 everything else.  Inspired by Claude Code's ``/compact``.
         """
+        original_messages = messages
         # Reset per-call summary failure state — callers inspect these fields
         # after compress() returns to decide whether to surface a warning.
         self._last_summary_dropped_count = 0
@@ -1486,21 +1489,19 @@ The user has requested that this compaction PRIORITISE preserving all informatio
                     )
             compressed.append(msg)
 
-        # If LLM summary failed, insert a static fallback so the model
-        # knows context was lost rather than silently dropping everything.
+        # If LLM summary failed, leave the transcript unchanged.  Inserting a
+        # marker and dropping the middle turns creates irreversible context
+        # loss exactly when the summarizer is unhealthy (timeout, bad aux
+        # provider, network issue).  Record the failure so callers can warn,
+        # then retry compression on a later turn after cooldown/credential
+        # recovery instead of pretending the lost work was summarized.
         if not summary:
             if not self.quiet_mode:
-                logger.warning("Summary generation failed — inserting static fallback context marker")
-            n_dropped = compress_end - compress_start
-            self._last_summary_dropped_count = n_dropped
+                logger.warning("Summary generation failed — leaving conversation uncompressed")
+            n_would_drop = compress_end - compress_start
+            self._last_summary_dropped_count = n_would_drop
             self._last_summary_fallback_used = True
-            summary = (
-                f"{SUMMARY_PREFIX}\n"
-                f"Summary generation was unavailable. {n_dropped} message(s) were "
-                f"removed to free context space but could not be summarized. The removed "
-                f"messages contained earlier work in this session. Continue based on the "
-                f"recent messages below and the current state of any files or resources."
-            )
+            return original_messages
 
         _merge_summary_into_tail = False
         last_head_role = messages[compress_start - 1].get("role", "user") if compress_start > 0 else "user"

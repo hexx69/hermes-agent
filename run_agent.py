@@ -10690,13 +10690,17 @@ class AIAgent:
             compressed = self.context_compressor.compress(messages, current_tokens=approx_tokens)
 
         summary_error = getattr(self.context_compressor, "_last_summary_error", None)
+        summary_fallback_used = bool(getattr(self.context_compressor, "_last_summary_fallback_used", False))
         if summary_error:
             if getattr(self, "_last_compression_summary_warning", None) != summary_error:
                 self._last_compression_summary_warning = summary_error
-                self._emit_warning(
-                    f"⚠ Compression summary failed: {summary_error}. "
-                    "Inserted a fallback context marker."
-                )
+                if summary_fallback_used:
+                    self._emit_warning(
+                        f"⚠ Compression summary failed: {summary_error}. "
+                        "Preserved the raw conversation; will retry compression later."
+                    )
+                else:
+                    self._emit_warning(f"⚠ Compression summary failed: {summary_error}.")
         else:
             # No hard failure — but did the configured aux model error out
             # and get recovered by retrying on main?  Surface that so users
@@ -10714,6 +10718,15 @@ class AIAgent:
                         f"({_aux_fail_err or 'unknown error'}). Recovered using main model — "
                         "check auxiliary.compression.model in config.yaml."
                     )
+
+        if summary_error and summary_fallback_used:
+            # The compressor deliberately returned the original transcript on
+            # summary failure. Do not rotate/split the session or append any
+            # compaction notes: doing so would make the live gateway look as if
+            # raw turns were replaced by a fallback marker even though the safe
+            # behavior is to preserve every message and try again later.
+            active_system_prompt = self._cached_system_prompt or self._build_system_prompt(system_message)
+            return compressed, active_system_prompt
 
         todo_snapshot = self._todo_store.format_for_injection()
         if todo_snapshot:
