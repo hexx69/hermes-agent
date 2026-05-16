@@ -467,6 +467,46 @@ class TestPreflightCompression:
             for ev, msg in status_messages
         )
 
+    def test_preflight_summary_failure_preserves_raw_without_fallback_marker(self, agent):
+        """A failed summary must not rotate/split or claim a fallback marker was inserted."""
+        messages = [
+            {"role": "user" if i % 2 == 0 else "assistant", "content": f"msg {i}"}
+            for i in range(12)
+        ]
+        db = MagicMock()
+        warnings = []
+        agent.status_callback = lambda ev, msg: warnings.append((ev, msg))
+        agent._cached_system_prompt = "cached system prompt"
+        agent.session_id = "session-before"
+        agent._session_db = db
+        compressor = MagicMock()
+        compressor.compress.return_value = messages
+        compressor._last_summary_error = "Connection error."
+        compressor._last_summary_fallback_used = True
+        agent.context_compressor = compressor
+
+        result_messages, result_prompt = agent._compress_context(
+            messages,
+            "system override",
+            approx_tokens=139_410,
+            task_id="test-task",
+        )
+
+        assert result_messages is messages
+        assert result_prompt == "cached system prompt"
+        assert agent.session_id == "session-before"
+        db.end_session.assert_not_called()
+        db.create_session.assert_not_called()
+        assert all("Inserted a fallback context marker" not in msg for _, msg in warnings)
+        assert all("fallback context marker" not in msg for _, msg in warnings)
+        assert any(
+            ev == "warn"
+            and "Compression summary failed: Connection error." in msg
+            and "Preserved the raw conversation" in msg
+            and "will retry compression later" in msg
+            for ev, msg in warnings
+        )
+
     def test_no_preflight_when_under_threshold(self, agent):
         """When history fits within context, no preflight compression needed."""
         agent.compression_enabled = True

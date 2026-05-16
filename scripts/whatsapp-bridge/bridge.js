@@ -12,6 +12,8 @@
  *   POST /send-media     - Send media natively { chatId, filePath, mediaType?, caption?, fileName? }
  *   POST /typing         - Send typing indicator { chatId }
  *   GET  /chat/:id       - Get chat info
+ *   GET  /chats          - List chats discovered/synced by Baileys
+ *   GET  /contacts       - List contacts discovered/synced by Baileys
  *   GET  /health         - Health check
  *
  * Usage:
@@ -57,6 +59,21 @@ const REPLY_PREFIX = process.env.WHATSAPP_REPLY_PREFIX === undefined
   : process.env.WHATSAPP_REPLY_PREFIX.replace(/\\n/g, '\n');
 const MAX_MESSAGE_LENGTH = parseInt(process.env.WHATSAPP_MAX_MESSAGE_LENGTH || '4096', 10);
 const CHUNK_DELAY_MS = parseInt(process.env.WHATSAPP_CHUNK_DELAY_MS || '300', 10);
+const IGNORE_INCOMING =
+  typeof process !== 'undefined' &&
+  process.env &&
+  typeof process.env.WHATSAPP_IGNORE_INCOMING === 'string' &&
+  ['1', 'true', 'yes', 'on'].includes(process.env.WHATSAPP_IGNORE_INCOMING.toLowerCase());
+const DISABLE_SEND =
+  typeof process !== 'undefined' &&
+  process.env &&
+  typeof process.env.WHATSAPP_DISABLE_SEND === 'string' &&
+  ['1', 'true', 'yes', 'on'].includes(process.env.WHATSAPP_DISABLE_SEND.toLowerCase());
+const SYNC_FULL_HISTORY =
+  typeof process !== 'undefined' &&
+  process.env &&
+  typeof process.env.WHATSAPP_SYNC_FULL_HISTORY === 'string' &&
+  ['1', 'true', 'yes', 'on'].includes(process.env.WHATSAPP_SYNC_FULL_HISTORY.toLowerCase());
 
 function sleep(ms) {
   return new Promise(resolve => setTimeout(resolve, ms));
@@ -149,6 +166,115 @@ let lidToPhone = buildLidMap();
 
 const logger = pino({ level: 'warn' });
 
+const CHAT_CACHE_PATH = path.join(SESSION_DIR, 'hermes-chat-cache.json');
+const CONTACT_CACHE_PATH = path.join(SESSION_DIR, 'hermes-contact-cache.json');
+
+function loadJsonMap(filePath) {
+  try {
+    if (!existsSync(filePath)) return {};
+    const parsed = JSON.parse(readFileSync(filePath, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveJsonMap(filePath, map) {
+  try {
+    mkdirSync(path.dirname(filePath), { recursive: true });
+    writeFileSync(filePath, JSON.stringify(map, null, 2), 'utf8');
+  } catch {}
+}
+
+const chatCache = loadJsonMap(CHAT_CACHE_PATH);
+const contactCache = loadJsonMap(CONTACT_CACHE_PATH);
+
+function normalizeCacheId(value) {
+  return value ? String(value).replace(/:\d+@/, '@') : '';
+}
+
+function displayNameFor(item) {
+  return item?.name || item?.notify || item?.verifiedName || item?.pushName || item?.subject || '';
+}
+
+function rememberContact(contact = {}) {
+  const id = normalizeCacheId(contact.id || contact.jid || contact.lid || contact.phoneNumber);
+  if (!id) return;
+  contactCache[id] = {
+    ...(contactCache[id] || {}),
+    id,
+    name: displayNameFor(contact) || contactCache[id]?.name || '',
+    phone: id.endsWith('@s.whatsapp.net') ? id.replace(/@.*/, '') : (contactCache[id]?.phone || ''),
+    lid: id.endsWith('@lid') ? id : (contactCache[id]?.lid || ''),
+    isBusiness: Boolean(contact.isBusiness) || Boolean(contactCache[id]?.isBusiness),
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function rememberChat(chat = {}) {
+  const id = normalizeCacheId(chat.id || chat.jid || chat.remoteJid);
+  if (!id) return;
+  chatCache[id] = {
+    ...(chatCache[id] || {}),
+    id,
+    name: displayNameFor(chat) || chatCache[id]?.name || id.replace(/@.*/, ''),
+    isGroup: id.endsWith('@g.us'),
+    unreadCount: chat.unreadCount ?? chatCache[id]?.unreadCount ?? 0,
+    conversationTimestamp: chat.conversationTimestamp?.low || chat.conversationTimestamp || chatCache[id]?.conversationTimestamp || null,
+    updatedAt: new Date().toISOString(),
+  };
+}
+
+function listCache(map, { q = '', limit = 500 } = {}) {
+  const query = String(q || '').toLowerCase();
+  return Object.values(map)
+    .filter(item => !query || JSON.stringify(item).toLowerCase().includes(query))
+    .sort((a, b) => String(b.updatedAt || '').localeCompare(String(a.updatedAt || '')))
+    .slice(0, Math.max(1, Math.min(parseInt(limit, 10) || 500, 5000)));
+}
+
+function seedKnownContactsFromSession() {
+  try {
+    for (const f of readdirSync(SESSION_DIR)) {
+      let m = f.match(/^device-list-(\d+)\.json$/);
+      if (m) {
+        const id = `${m[1]}@s.whatsapp.net`;
+        contactCache[id] = {
+          ...(contactCache[id] || {}),
+          id,
+          name: contactCache[id]?.name || m[1],
+          phone: m[1],
+          lid: contactCache[id]?.lid || '',
+          isBusiness: Boolean(contactCache[id]?.isBusiness),
+          source: contactCache[id]?.source || 'session-device-list',
+          updatedAt: contactCache[id]?.updatedAt || new Date().toISOString(),
+        };
+        continue;
+      }
+      m = f.match(/^lid-mapping-(\d+)\.json$/);
+      if (m) {
+        try {
+          const lid = JSON.parse(readFileSync(path.join(SESSION_DIR, f), 'utf8'));
+          const id = `${m[1]}@s.whatsapp.net`;
+          contactCache[id] = {
+            ...(contactCache[id] || {}),
+            id,
+            name: contactCache[id]?.name || m[1],
+            phone: m[1],
+            lid: lid ? `${lid}@lid` : (contactCache[id]?.lid || ''),
+            isBusiness: Boolean(contactCache[id]?.isBusiness),
+            source: contactCache[id]?.source || 'session-lid-mapping',
+            updatedAt: contactCache[id]?.updatedAt || new Date().toISOString(),
+          };
+        } catch {}
+      }
+    }
+    saveJsonMap(CONTACT_CACHE_PATH, contactCache);
+  } catch {}
+}
+
+seedKnownContactsFromSession();
+
 // Message queue for polling
 const messageQueue = [];
 const MAX_QUEUE_SIZE = 100;
@@ -170,7 +296,7 @@ async function startSocket() {
     logger,
     printQRInTerminal: false,
     browser: ['Hermes Agent', 'Chrome', '120.0'],
-    syncFullHistory: false,
+    syncFullHistory: SYNC_FULL_HISTORY,
     markOnlineOnConnect: false,
     // Required for Baileys 7.x: without this, incoming messages that need
     // E2EE session re-establishment are silently dropped (msg.message === null)
@@ -183,10 +309,43 @@ async function startSocket() {
 
   sock.ev.on('creds.update', () => { saveCreds(); lidToPhone = buildLidMap(); });
 
+  sock.ev.on('messaging-history.set', ({ chats = [], contacts = [], isLatest, progress, syncType }) => {
+    for (const chat of chats) rememberChat(chat);
+    for (const contact of contacts) rememberContact(contact);
+    saveJsonMap(CHAT_CACHE_PATH, chatCache);
+    saveJsonMap(CONTACT_CACHE_PATH, contactCache);
+    if (WHATSAPP_DEBUG) {
+      try { console.log(JSON.stringify({ event: 'history_set', chats: chats.length, contacts: contacts.length, isLatest, progress, syncType })); } catch {}
+    }
+  });
+
+  sock.ev.on('chats.upsert', (chats = []) => {
+    for (const chat of chats) rememberChat(chat);
+    saveJsonMap(CHAT_CACHE_PATH, chatCache);
+  });
+
+  sock.ev.on('chats.update', (chats = []) => {
+    for (const chat of chats) rememberChat(chat);
+    saveJsonMap(CHAT_CACHE_PATH, chatCache);
+  });
+
+  sock.ev.on('contacts.upsert', (contacts = []) => {
+    for (const contact of contacts) rememberContact(contact);
+    saveJsonMap(CONTACT_CACHE_PATH, contactCache);
+  });
+
+  sock.ev.on('contacts.update', (contacts = []) => {
+    for (const contact of contacts) rememberContact(contact);
+    saveJsonMap(CONTACT_CACHE_PATH, contactCache);
+  });
+
   sock.ev.on('connection.update', (update) => {
     const { connection, lastDisconnect, qr } = update;
 
     if (qr) {
+      if (process.env.WHATSAPP_QR_FILE) {
+        try { writeFileSync(process.env.WHATSAPP_QR_FILE, qr, 'utf8'); } catch {}
+      }
       console.log('\n📱 Scan this QR code with WhatsApp on your phone:\n');
       qrcode.generate(qr, { small: true });
       console.log('\nWaiting for scan...\n');
@@ -220,6 +379,12 @@ async function startSocket() {
   });
 
   sock.ev.on('messages.upsert', async ({ messages, type }) => {
+    // Privacy/off mode: maintain the WhatsApp connection but do not inspect,
+    // parse, download, queue, or log incoming message contents/IDs. This is
+    // useful for linked personal accounts where Hermes should stay blind until
+    // the operator explicitly enables ingestion.
+    if (IGNORE_INCOMING) return;
+
     // In self-chat mode, your own messages commonly arrive as 'append' rather
     // than 'notify'. Accept both and filter agent echo-backs below.
     if (type !== 'notify' && type !== 'append') return;
@@ -246,6 +411,10 @@ async function startSocket() {
       const senderId = msg.key.participant || chatId;
       const isGroup = chatId.endsWith('@g.us');
       const senderNumber = senderId.replace(/@.*/, '');
+      rememberChat({ id: chatId, name: isGroup ? chatId.split('@')[0] : (msg.pushName || senderNumber), pushName: msg.pushName });
+      rememberContact({ id: senderId, name: msg.pushName || senderNumber, pushName: msg.pushName });
+      saveJsonMap(CHAT_CACHE_PATH, chatCache);
+      saveJsonMap(CONTACT_CACHE_PATH, contactCache);
 
       // Handle fromMe messages based on mode
       if (msg.key.fromMe) {
@@ -380,6 +549,37 @@ async function startSocket() {
         body = `[${mediaType} received]`;
       }
 
+      const quotedMessageId = contextInfo?.stanzaId || contextInfo?.quotedMessageId || '';
+      const isReplyDeleteCommand = /\b(?:lea\s+)?delete\s+(?:this|it|that)\b/i.test(body || '');
+      const quotedIsBotMessage = quotedParticipant && botIds.includes(quotedParticipant);
+      if (isReplyDeleteCommand && quotedMessageId && quotedIsBotMessage) {
+        try {
+          const deleteKey = { remoteJid: chatId, fromMe: true, id: quotedMessageId };
+          await sock.sendMessage(chatId, { delete: deleteKey });
+          try {
+            console.log(JSON.stringify({
+              event: 'delete_quoted',
+              success: true,
+              chatId,
+              messageId: quotedMessageId,
+              requestedBy: senderId,
+            }));
+          } catch {}
+          continue;
+        } catch (err) {
+          try {
+            console.error(JSON.stringify({
+              event: 'delete_quoted',
+              success: false,
+              chatId,
+              messageId: quotedMessageId,
+              requestedBy: senderId,
+              error: err?.message || String(err),
+            }));
+          } catch {}
+        }
+      }
+
       // Ignore Hermes' own reply messages in self-chat mode to avoid loops.
       if (msg.key.fromMe && ((REPLY_PREFIX && body.startsWith(REPLY_PREFIX)) || recentlySentIds.has(msg.key.id))) {
         if (WHATSAPP_DEBUG) {
@@ -413,6 +613,7 @@ async function startSocket() {
         mediaUrls,
         mentionedIds,
         quotedParticipant,
+        quotedMessageId,
         botIds,
         timestamp: msg.messageTimestamp,
       };
@@ -468,6 +669,9 @@ app.get('/messages', (req, res) => {
 
 // Send a message
 app.post('/send', async (req, res) => {
+  if (DISABLE_SEND) {
+    return res.status(403).json({ error: 'Sending is disabled for this bridge' });
+  }
   if (!sock || connectionState !== 'connected') {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
@@ -501,6 +705,9 @@ app.post('/send', async (req, res) => {
 
 // Edit a previously sent message
 app.post('/edit', async (req, res) => {
+  if (DISABLE_SEND) {
+    return res.status(403).json({ error: 'Sending is disabled for this bridge' });
+  }
   if (!sock || connectionState !== 'connected') {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
@@ -533,6 +740,29 @@ app.post('/edit', async (req, res) => {
   }
 });
 
+// Delete/revoke a previously sent message for everyone
+app.post('/delete', async (req, res) => {
+  if (DISABLE_SEND) {
+    return res.status(403).json({ error: 'Sending is disabled for this bridge' });
+  }
+  if (!sock || connectionState !== 'connected') {
+    return res.status(503).json({ error: 'Not connected to WhatsApp' });
+  }
+
+  const { chatId, messageId } = req.body;
+  if (!chatId || !messageId) {
+    return res.status(400).json({ error: 'chatId and messageId are required' });
+  }
+
+  try {
+    const key = { id: messageId, fromMe: true, remoteJid: chatId };
+    const sent = await sock.sendMessage(chatId, { delete: key });
+    res.json({ success: true, messageId: sent?.key?.id });
+  } catch (err) {
+    res.status(500).json({ error: err.message });
+  }
+});
+
 // MIME type map and media type inference for /send-media
 const MIME_MAP = {
   jpg: 'image/jpeg', jpeg: 'image/jpeg', png: 'image/png',
@@ -554,6 +784,9 @@ function inferMediaType(ext) {
 
 // Send media (image, video, document) natively
 app.post('/send-media', async (req, res) => {
+  if (DISABLE_SEND) {
+    return res.status(403).json({ error: 'Sending is disabled for this bridge' });
+  }
   if (!sock || connectionState !== 'connected') {
     return res.status(503).json({ error: 'Not connected to WhatsApp' });
   }
@@ -631,6 +864,9 @@ app.post('/send-media', async (req, res) => {
 
 // Typing indicator
 app.post('/typing', async (req, res) => {
+  if (DISABLE_SEND) {
+    return res.status(403).json({ error: 'Sending is disabled for this bridge' });
+  }
   if (!sock || connectionState !== 'connected') {
     return res.status(503).json({ error: 'Not connected' });
   }
@@ -671,11 +907,31 @@ app.get('/chat/:id', async (req, res) => {
   });
 });
 
+// List chats discovered by history sync and incoming/outgoing activity.
+// This is not guaranteed to be the phone's entire address book; WhatsApp only
+// exposes what the linked web session has synced or seen.
+app.get('/chats', (req, res) => {
+  res.json({
+    count: Object.keys(chatCache).length,
+    chats: listCache(chatCache, { q: req.query.q, limit: req.query.limit }),
+  });
+});
+
+// List contacts discovered by history sync and incoming/outgoing activity.
+app.get('/contacts', (req, res) => {
+  res.json({
+    count: Object.keys(contactCache).length,
+    contacts: listCache(contactCache, { q: req.query.q, limit: req.query.limit }),
+  });
+});
+
 // Health check
 app.get('/health', (req, res) => {
   res.json({
     status: connectionState,
     queueLength: messageQueue.length,
+    ignoreIncoming: IGNORE_INCOMING,
+    sendingDisabled: DISABLE_SEND,
     uptime: process.uptime(),
   });
 });
@@ -691,6 +947,12 @@ if (PAIR_ONLY) {
   app.listen(PORT, '127.0.0.1', () => {
     console.log(`🌉 WhatsApp bridge listening on port ${PORT} (mode: ${WHATSAPP_MODE})`);
     console.log(`📁 Session stored in: ${SESSION_DIR}`);
+    if (IGNORE_INCOMING) {
+      console.log(`🔕 Incoming ingestion is OFF — messages are not inspected, downloaded, queued, or logged.`);
+    }
+    if (DISABLE_SEND) {
+      console.log(`🚫 Sending is OFF — /send, /edit, /send-media, and /typing return 403.`);
+    }
     if (ALLOWED_USERS.size > 0) {
       console.log(`🔒 Allowed users: ${Array.from(ALLOWED_USERS).join(', ')}`);
     } else if (WHATSAPP_MODE === 'self-chat') {
